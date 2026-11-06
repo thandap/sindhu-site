@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
-type OrderStatus = "new" | "confirmed" | "preparing" | "ready" | "completed";
+type OrderStatus = "new" | "confirmed" | "preparing" | "ready" | "completed" | "canceled";
 
 type OrderItem = {
   id: string;
@@ -16,6 +16,7 @@ type Order = {
   id: string;
   tenantSlug: string;
   paymentStatus: string;
+  refundStatus?: string | null;
   customerName: string;
   customerPhone: string;
   notes?: string;
@@ -41,6 +42,8 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
   const [newPaidOrderCount, setNewPaidOrderCount] = useState(0);
 
   const previousOrdersRef = useRef<Map<string, string> | null>(null);
+  const [checkingRefundId, setCheckingRefundId] = useState<string | null>(null);
+  const [cancelingOrderId, setCancelingOrderId] = useState<string | null>(null);
 
   async function loadOrders() {
     try {
@@ -115,6 +118,120 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
     }
   }
 
+  async function checkRefundStatus(orderId: string) {
+    if (checkingRefundId) return;
+
+    setCheckingRefundId(orderId);
+
+    try {
+      const response = await fetch("/api/orders/refund-status", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          id: orderId,
+          tenantSlug,
+        }),
+      });
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        alert(result.message || "Unable to check refund status.");
+        return;
+      }
+
+      alert(
+        `Refund status: ${result.refundStatus ?? "UNKNOWN"}`
+      );
+
+      // Refresh the order list without reloading the page.
+      const ordersResponse = await fetch(
+        `/api/orders?tenant=${encodeURIComponent(tenantSlug)}`,
+        { cache: "no-store" }
+      );
+
+      if (!ordersResponse.ok) {
+        throw new Error("Unable to refresh orders.");
+      }
+
+      const ordersResult = await ordersResponse.json();
+
+      if (ordersResult.success) {
+        setOrders(ordersResult.orders);
+      }
+    } catch (error) {
+      console.error("Refund status check failed:", error);
+      alert("Unable to check refund status. Please try again.");
+    } finally {
+      setCheckingRefundId(null);
+    }
+  }
+
+  async function cancelAndRefund(order: Order) {
+    if (cancelingOrderId || checkingRefundId) return;
+
+    const confirmed = window.confirm(
+      `Cancel order ${order.id}?\n\n` +
+      `A full refund of $${order.total.toFixed(2)} will be requested through Stripe.\n\n` +
+      `This action cannot be undone.`
+    );
+
+    if (!confirmed) return;
+
+    setCancelingOrderId(order.id);
+
+    try {
+      const response = await fetch("/api/orders/cancel", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          id: order.id,
+          tenantSlug,
+        }),
+      });
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        alert(
+          result.message ||
+          "Cancellation could not be confirmed. Check refund status."
+        );
+      } else {
+        alert(
+          result.message ||
+          `Order canceled. Refund status: ${result.refundStatus}`
+        );
+      }
+
+      // Refresh orders even when Stripe returns an uncertain result.
+      // The order may already have been marked CANCELED.
+      const ordersResponse = await fetch(
+        `/api/orders?tenant=${encodeURIComponent(tenantSlug)}`,
+        { cache: "no-store" }
+      );
+
+      if (ordersResponse.ok) {
+        const ordersResult = await ordersResponse.json();
+
+        if (ordersResult.success) {
+          setOrders(ordersResult.orders);
+        }
+      }
+    } catch (error) {
+      console.error("Cancel and refund failed:", error);
+      alert(
+        "Cancellation result is uncertain. Refresh orders and check refund status before taking further action."
+      );
+    } finally {
+      setCancelingOrderId(null);
+    }
+  }
+
   useEffect(() => {
     previousOrdersRef.current = null;
     setNewPaidOrderCount(0);
@@ -134,9 +251,16 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
     }
 
     if (filter === "awaiting-payment") {
-      return order.paymentStatus !== "paid";
-    }
+  return (
+    order.status !== "canceled" &&
+    order.paymentStatus !== "paid" &&
+    order.paymentStatus !== "refunded"
+  );
+}
 
+    if (filter === "canceled") {
+      return order.status === "canceled";
+    }
     if (filter === "new") {
       return order.status === "new" && order.paymentStatus === "paid";
     }
@@ -150,8 +274,11 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
     ).length,
 
     awaitingPayment: orders.filter(
-      (o) => o.paymentStatus !== "paid"
-    ).length,
+  (o) =>
+    o.status !== "canceled" &&
+    o.paymentStatus !== "paid" &&
+    o.paymentStatus !== "refunded"
+).length,
 
     preparing: orders.filter(
       (o) => o.status === "preparing" && o.paymentStatus === "paid"
@@ -174,6 +301,8 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
         return "bg-green-100 text-green-700";
       case "completed":
         return "bg-gray-200 text-gray-700";
+      case "canceled":
+        return "bg-red-100 text-red-700";
       default:
         return "";
     }
@@ -235,6 +364,7 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
             "preparing",
             "ready",
             "completed",
+            "canceled",
           ].map((f) => (
             <button
               key={f}
@@ -310,7 +440,33 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
                 </div>
 
                 {/* ACTIONS */}
-                {order.paymentStatus !== "paid" ? (
+                {order.status === "canceled" ? (
+                  <div className="mt-4 space-y-1">
+                    <p className="text-sm font-medium text-red-700">
+                      Order Canceled — Payment: {order.paymentStatus.toUpperCase()}
+                    </p>
+
+                    <p className="text-sm text-slate-700">
+                      Refund Status:{" "}
+                      <span className="font-semibold">
+                        {order.refundStatus?.toUpperCase() ?? "NOT REQUESTED"}
+                      </span>
+                    </p>
+                    {order.refundStatus &&
+                      order.refundStatus !== "succeeded" && (
+                        <button
+                          type="button"
+                          onClick={() => checkRefundStatus(order.id)}
+                          disabled={checkingRefundId !== null}
+                          className="mt-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {checkingRefundId === order.id
+                            ? "Checking Refund..."
+                            : "Check Refund Status"}
+                        </button>
+                      )}
+                  </div>
+                ) : order.paymentStatus !== "paid" ? (
                   <div className="mt-4">
                     <p className="text-sm font-medium text-amber-700">
                       Awaiting Payment — Kitchen actions unavailable
@@ -344,12 +500,18 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
 
                       if (!action) {
                         return (
-                          <span className="text-sm font-medium text-green-700">
-                            Order Completed
+                          <span
+                            className={`text-sm font-medium ${order.status === "completed"
+                              ? "text-green-700"
+                              : "text-red-700"
+                              }`}
+                          >
+                            {order.status === "completed"
+                              ? "Order Completed"
+                              : "Order Canceled"}
                           </span>
                         );
                       }
-
                       return (
                         <button
                           type="button"
@@ -360,6 +522,23 @@ export default function TenantAdminOrdersClient({ tenant }: Props) {
                         </button>
                       );
                     })()}
+                    {(order.status === "new" ||
+                      order.status === "confirmed") &&
+                      order.paymentStatus === "paid" && (
+                        <button
+                          type="button"
+                          onClick={() => cancelAndRefund(order)}
+                          disabled={
+                            cancelingOrderId !== null ||
+                            checkingRefundId !== null
+                          }
+                          className="rounded-lg border border-red-300 bg-white px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {cancelingOrderId === order.id
+                            ? "Canceling..."
+                            : "Cancel & Refund"}
+                        </button>
+                      )}
                   </div>
                 )}
               </div>

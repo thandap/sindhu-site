@@ -19,6 +19,7 @@ function mapOrder(order: any) {
     total: order.totalCents / 100,
     status: order.status.toLowerCase(),
     paymentStatus: order.paymentStatus.toLowerCase(),
+    refundStatus: order.refundStatus ?? null,
     createdAt: order.createdAt,
     items: order.items.map((item: any) => ({
       id: item.id,
@@ -94,9 +95,32 @@ export async function GET(request: NextRequest) {
       },
     });
 
+    const orderIds = orders.map((order) => order.id);
+
+    const refunds = await prisma.refund.findMany({
+      where: {
+        tenantId: admin.tenantId,
+        orderId: { in: orderIds },
+      },
+      select: {
+        orderId: true,
+        status: true,
+      },
+    });
+
+    const refundStatusByOrder = new Map(
+      refunds.map((refund) => [
+        refund.orderId,
+        refund.status.toLowerCase(),
+      ])
+    );
+
     return NextResponse.json({
       success: true,
-      orders: orders.map(mapOrder),
+      orders: orders.map((order) => ({
+        ...mapOrder(order),
+        refundStatus: refundStatusByOrder.get(order.id) ?? null,
+      })),
     });
   } catch (error) {
     console.error("GET /api/orders failed:", error);

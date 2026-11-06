@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import { stripe } from "@/lib/stripe";
 import { prisma } from "@/lib/db/prisma";
-import { PaymentStatus } from "@/lib/generated/prisma/client";
+import {  OrderStatus, PaymentStatus,} from "@/lib/generated/prisma/client";
 
 type PaymentOutcome = "PAID" | "FAILED";
 
@@ -94,16 +94,17 @@ async function updatePayment(
       throw new Error("Stripe currency mismatch");
     }
 
-    // Never overwrite a refunded or canceled payment.
-    // Never overwrite refunded or canceled payments.
-    if (
-      order.paymentStatus === PaymentStatus.REFUNDED ||
-      order.paymentStatus === PaymentStatus.CANCELED ||
-      payment.status === PaymentStatus.REFUNDED ||
-      payment.status === PaymentStatus.CANCELED
-    ) {
-      return;
-    }
+ // A canceled order must never be reactivated by a delayed
+// Stripe payment confirmation or failure event.
+if (
+  order.status === OrderStatus.CANCELED ||
+  order.paymentStatus === PaymentStatus.REFUNDED ||
+  order.paymentStatus === PaymentStatus.CANCELED ||
+  payment.status === PaymentStatus.REFUNDED ||
+  payment.status === PaymentStatus.CANCELED
+) {
+  return;
+}
 
     // A late failure must never overwrite a successful payment.
     if (
@@ -161,6 +162,154 @@ function getSessionReference(
     clientReferenceId: session.client_reference_id,
   };
 }
+
+
+async function updateRefund(stripeRefund: Stripe.Refund) {
+
+  // Resolve the original PaymentIntent when Stripe omits it
+  // from the refund payload.
+  let refundPaymentIntentId =
+    typeof stripeRefund.payment_intent === "string"
+      ? stripeRefund.payment_intent
+      : stripeRefund.payment_intent?.id ?? null;
+
+  if (!refundPaymentIntentId) {
+    const chargeId =
+      typeof stripeRefund.charge === "string"
+        ? stripeRefund.charge
+        : stripeRefund.charge?.id;
+
+    if (!chargeId) {
+      throw new Error("Refund has no associated Stripe charge");
+    }
+
+    const charge = await stripe.charges.retrieve(chargeId);
+
+    refundPaymentIntentId =
+      typeof charge.payment_intent === "string"
+        ? charge.payment_intent
+        : charge.payment_intent?.id ?? null;
+  }
+
+  if (!refundPaymentIntentId) {
+    throw new Error("Unable to verify refund PaymentIntent");
+  }
+
+  const refundRecord = await prisma.refund.findFirst({
+    where: {
+      OR: [
+        { stripeRefundId: stripeRefund.id },
+        ...(stripeRefund.metadata?.refundId
+          ? [{ id: stripeRefund.metadata.refundId }]
+          : []),
+      ],
+    },
+  });
+
+  if (!refundRecord) {
+    console.warn("Unrecognized Stripe refund:", stripeRefund.id);
+    return;
+  }
+
+  await prisma.$transaction(async (tx) => {
+    const currentRefund = await tx.refund.findUnique({
+      where: { id: refundRecord.id },
+    });
+
+    if (!currentRefund) {
+      throw new Error("Refund record not found");
+    }
+
+    const [payment, order] = await Promise.all([
+      tx.payment.findUnique({
+        where: { id: refundRecord.paymentId },
+      }),
+      tx.order.findUnique({
+        where: { id: refundRecord.orderId },
+      }),
+    ]);
+
+
+    const refundMetadata = stripeRefund.metadata ?? {};
+
+    if (
+      (refundMetadata.refundId &&
+        refundMetadata.refundId !== refundRecord.id) ||
+      (refundMetadata.tenantId &&
+        refundMetadata.tenantId !== refundRecord.tenantId) ||
+      (refundMetadata.orderId &&
+        refundMetadata.orderId !== refundRecord.orderId) ||
+      (refundMetadata.paymentId &&
+        refundMetadata.paymentId !== refundRecord.paymentId)
+    ) {
+      throw new Error("Stripe refund metadata mismatch");
+    }
+
+    if (
+      !payment ||
+      !order ||
+      payment.tenantId !== refundRecord.tenantId ||
+      order.tenantId !== refundRecord.tenantId ||
+      payment.orderId !== order.id ||
+      stripeRefund.amount !== refundRecord.amountCents ||
+      (refundRecord.stripeRefundId &&
+        refundRecord.stripeRefundId !== stripeRefund.id) ||
+      (!payment.stripePaymentIntentId ||
+        refundPaymentIntentId !== payment.stripePaymentIntentId)
+    ) {
+      throw new Error("Stripe refund validation mismatch");
+    }
+
+
+    // Stripe events can arrive out of order.
+    // Never downgrade a refund already recorded as successful.
+    if (currentRefund.status === "SUCCEEDED") {
+      return;
+    }
+
+    const status =
+      stripeRefund.status === "succeeded"
+        ? "SUCCEEDED"
+        : stripeRefund.status === "failed" ||
+          stripeRefund.status === "canceled"
+          ? "FAILED"
+          : "PENDING";
+
+    const updated = await tx.refund.updateMany({
+      where: {
+        id: refundRecord.id,
+        status: {
+          not: "SUCCEEDED",
+        },
+        OR: [
+          { stripeRefundId: null },
+          { stripeRefundId: stripeRefund.id },
+        ],
+      },
+      data: {
+        stripeRefundId: stripeRefund.id,
+        status,
+      },
+    });
+
+    if (updated.count !== 1) {
+      return;
+    }
+
+    if (status === "SUCCEEDED") {
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: { status: PaymentStatus.REFUNDED },
+      });
+
+      await tx.order.update({
+        where: { id: order.id },
+        data: { paymentStatus: PaymentStatus.REFUNDED },
+      });
+    }
+  });
+}
+
 
 export async function POST(request: Request) {
   const body = await request.text();
@@ -245,6 +394,35 @@ export async function POST(request: Request) {
           "FAILED",
           intent
         );
+
+        break;
+      }
+      case "charge.refund.updated": {
+        const eventRefund = event.data.object as Stripe.Refund;
+
+        // Retrieve the current state instead of relying on an
+        // event that may have arrived out of order.
+        const currentRefund = await stripe.refunds.retrieve(
+          eventRefund.id
+        );
+
+        await updateRefund(currentRefund);
+        break;
+      }
+
+      case "charge.refunded": {
+        const charge = event.data.object as Stripe.Charge;
+
+        // A charge can have multiple refunds.
+        // Retrieve the current refund records from Stripe.
+        const refunds = await stripe.refunds.list({
+          charge: charge.id,
+          limit: 100,
+        });
+
+        for (const refund of refunds.data) {
+          await updateRefund(refund);
+        }
 
         break;
       }
