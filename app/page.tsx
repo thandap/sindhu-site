@@ -98,8 +98,8 @@ export default function Home() {
               </address>
               <p className="mt-3 text-slate-700">
                 Call/Text —{" "}
-                <a href="tel:+15175990349" className="font-medium text-orange-700 hover:underline">
-                  (517) 599-0349
+                <a href="tel:+15173513080" className="font-medium text-orange-700 hover:underline">
+                  (517) 351-3080
                 </a>
               </p>
               <p className="mt-2 text-sm text-slate-600">
