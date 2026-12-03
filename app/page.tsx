@@ -97,7 +97,8 @@ export default function Home() {
               </Link>
               <div className="mt-5 rounded-xl border border-orange-200 bg-orange-50 p-5">
                 <p className="font-semibold text-slate-900">
-                 Our East Lansing location is now open at Hannah Lofts!
+                  We are moving from Hannah Plaza to Hannah Lofts,
+                  just a couple of blocks from Hannah Plaza!
                 </p>
 
                 <address className="mt-5 not-italic leading-7 text-slate-700">
@@ -109,7 +110,7 @@ export default function Home() {
                 <p className="mt-3 text-slate-700">
                   Call/Text —{" "}
                   <a href="tel:+15175990349" className="font-medium text-orange-700 hover:underline">
-                    (517) 599-0349
+                    (517) 351-3080
                   </a>
                 </p>
 
